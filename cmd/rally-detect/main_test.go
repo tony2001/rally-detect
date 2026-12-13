@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"rally-detect"
+	"github.com/tony2001/rally-detect"
 )
 
 func TestFormatTime(t *testing.T) {

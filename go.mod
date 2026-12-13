@@ -1,4 +1,4 @@
-module rally-detect
+module github.com/tony2001/rally-detect
 
 go 1.25.11
 

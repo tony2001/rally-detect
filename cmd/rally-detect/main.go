@@ -11,7 +11,7 @@ import (
 	"strings"
 	"syscall"
 
-	"rally-detect"
+	"github.com/tony2001/rally-detect"
 )
 
 func formatTime(sec float64) string {
