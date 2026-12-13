@@ -149,42 +149,50 @@ func ralliesFromServeWhistles(whistles []Whistle, motion, regroupEnds []float64,
 		}
 
 		limit := min(start+options.MaxRally, videoEnd)
-		first := int(math.Round(start * videoFPS))
-		last := min(int(math.Round(limit*videoFPS)), len(motion)-1)
-		if last <= first {
+		end := rallyMotionEnd(motion, start, limit, thresh)
+		if end < start+options.MinRally {
 			continue
 		}
 
-		// Require two active frames in the first three seconds after the estimated serve.
-		active := 0
-		for _, m := range motion[first:min(first+3*videoFPS, last+1)] {
-			if m > thresh {
-				active++
-			}
-		}
-		if active < 2 {
-			continue
-		}
-
-		// Close the rally after two seconds below the motion threshold.
-		lastActive := -1
-		for idx := first; idx <= last; idx++ {
-			if motion[idx] > thresh {
-				lastActive = idx
-			} else if lastActive >= 0 && idx-lastActive >= 2*videoFPS {
-				break
-			}
-		}
-		end := min(float64(lastActive+1)/videoFPS, limit)
-		if end >= start+options.MinRally {
-			candidate.End = refineRallyEnd(start, end, options.MinRally, regroupEnds)
-			candidate.Source = "serve-whistle+motion"
-			candidate.AvgMotion = avgMotionInRange(motion, start, candidate.End)
-			rallies = append(rallies, candidate)
-			previousMotionEnd = end
-		}
+		candidate.End = refineRallyEnd(start, end, options.MinRally, regroupEnds)
+		candidate.Source = "serve-whistle+motion"
+		candidate.AvgMotion = avgMotionInRange(motion, start, candidate.End)
+		rallies = append(rallies, candidate)
+		previousMotionEnd = end
 	}
 	return rallies
+}
+
+// rallyMotionEnd returns the end of the motion interval, or zero when
+// the motion after the estimated serve is too weak to open a rally.
+func rallyMotionEnd(motion []float64, start, limit, threshold float64) float64 {
+	first := int(math.Round(start * videoFPS))
+	last := min(int(math.Round(limit*videoFPS)), len(motion)-1)
+	if last <= first {
+		return 0
+	}
+
+	// Require two active frames in the first three seconds after the estimated serve.
+	active := 0
+	for _, m := range motion[first:min(first+3*videoFPS, last+1)] {
+		if m > threshold {
+			active++
+		}
+	}
+	if active < 2 {
+		return 0
+	}
+
+	// Close the rally after two seconds below the motion threshold.
+	lastActive := -1
+	for i := first; i <= last; i++ {
+		if motion[i] > threshold {
+			lastActive = i
+		} else if lastActive >= 0 && i-lastActive >= 2*videoFPS {
+			break
+		}
+	}
+	return min(float64(lastActive+1)/videoFPS, limit)
 }
 
 func refineRallyEnd(start, end, minRally float64, regroupEnds []float64) float64 {

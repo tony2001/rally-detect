@@ -322,22 +322,19 @@ func courtRegroupEnds(frames []byte, pixels []int) []float64 {
 }
 
 func summarizeMotion(rawDiffs []float64) ([]float64, float64) {
-	// 3-frame (1.5s) moving average at 2 FPS
+	// Average each frame with its available neighbors.
 	smoothed := make([]float64, len(rawDiffs))
 	for i := range rawDiffs {
-		sum, count := 0.0, 0.0
-		for j := i - 1; j <= i+1; j++ {
-			if j >= 0 && j < len(rawDiffs) {
-				sum += rawDiffs[j]
-				count++
-			}
+		window := rawDiffs[max(0, i-1):min(len(rawDiffs), i+2)]
+		var sum float64
+		for _, diff := range window {
+			sum += diff
 		}
-		smoothed[i] = sum / count
+		smoothed[i] = sum / float64(len(window))
 	}
 
-	sorted := make([]float64, len(smoothed))
-	copy(sorted, smoothed)
-	sort.Float64s(sorted)
+	sorted := slices.Clone(smoothed)
+	slices.Sort(sorted)
 	median := sorted[len(sorted)/2]
 	p80 := sorted[int(float64(len(sorted))*0.80)]
 
