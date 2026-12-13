@@ -294,23 +294,25 @@ func TestProgressReport(t *testing.T) {
 		callback: func(p Progress) { updates = append(updates, p) },
 	}
 	report.phase(ProgressScanning)
-	report.advance(progressAudio, 80)
+	report.advance(progressAudio, 100)
 	report.last = time.Time{}
-	report.advance(progressVideo, 50)
+	report.advance(progressVideo, 100)
 	report.phase(ProgressFallback)
 	report.last = time.Time{}
 	report.advance(progressVideo, 20)
+	report.last = time.Time{}
 	report.advance(progressVideo, 75)
 	report.phase(ProgressFinalizing)
 	report.phase(ProgressComplete)
 
 	want := []Progress{
-		{Percent: 0, Phase: ProgressScanning},
-		{Percent: 50, Phase: ProgressScanning},
-		{Percent: 50, Phase: ProgressFallback},
-		{Percent: 75, Phase: ProgressFallback},
-		{Percent: 99, Phase: ProgressFinalizing},
-		{Percent: 100, Phase: ProgressComplete},
+		{Percent: 0, Phase: ProgressScanning, PhasePercent: 0},
+		{Percent: 99, Phase: ProgressScanning, PhasePercent: 99},
+		{Percent: 99, Phase: ProgressFallback, PhasePercent: 0},
+		{Percent: 99, Phase: ProgressFallback, PhasePercent: 20},
+		{Percent: 99, Phase: ProgressFallback, PhasePercent: 75},
+		{Percent: 99, Phase: ProgressFinalizing, PhasePercent: -1},
+		{Percent: 100, Phase: ProgressComplete, PhasePercent: 100},
 	}
 	if !slices.Equal(updates, want) {
 		t.Fatalf("progress = %+v, want %+v", updates, want)

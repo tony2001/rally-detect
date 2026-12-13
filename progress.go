@@ -12,8 +12,9 @@ import (
 
 // Progress describes the estimated completion of a detection run.
 type Progress struct {
-	Percent int    // 0 to 100, or -1 when the duration is unknown.
-	Phase   string // One of the Progress phase constants.
+	Percent      int    // Overall estimate, 0 to 100, or -1 when unknown.
+	Phase        string // One of the Progress phase constants.
+	PhasePercent int    // Estimate for Phase, 0 to 100, or -1 when indeterminate.
 }
 
 const (
@@ -66,14 +67,22 @@ func (p *progressReport) phase(phase string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.update.Phase = phase
-	if phase == ProgressFallback {
-		p.processed[progressVideo] = 0
-	}
-	if phase == ProgressFinalizing && p.duration > 0 {
-		p.update.Percent = 99
-	}
-	if phase == ProgressComplete {
+	p.update.PhasePercent = -1
+	switch phase {
+	case ProgressScanning, ProgressFallback:
+		if p.duration > 0 {
+			p.update.PhasePercent = 0
+		}
+		if phase == ProgressFallback {
+			p.processed[progressVideo] = 0
+		}
+	case ProgressFinalizing:
+		if p.duration > 0 {
+			p.update.Percent = 99
+		}
+	case ProgressComplete:
 		p.update.Percent = 100
+		p.update.PhasePercent = 100
 	}
 	p.emit()
 }
@@ -85,9 +94,15 @@ func (p *progressReport) advance(track progressTrack, seconds float64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.processed[track] = min(seconds, p.duration)
-	percent := min(99, int(100*(min(p.processed[progressAudio], p.processed[progressVideo])/p.duration)))
-	if percent > p.update.Percent && time.Since(p.last) >= 250*time.Millisecond {
-		p.update.Percent = percent
+	videoPercent := min(99, int(100*(p.processed[progressVideo]/p.duration)))
+	percent := min(videoPercent, int(100*(p.processed[progressAudio]/p.duration)))
+	phasePercent := percent
+	if p.update.Phase == ProgressFallback {
+		phasePercent = videoPercent
+	}
+	if (percent > p.update.Percent || phasePercent > p.update.PhasePercent) && time.Since(p.last) >= 250*time.Millisecond {
+		p.update.Percent = max(p.update.Percent, percent)
+		p.update.PhasePercent = phasePercent
 		p.emit()
 	}
 }

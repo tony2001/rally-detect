@@ -54,7 +54,7 @@ func TestDetectUsesDefaultVideoTrack(t *testing.T) {
 			}
 			if len(updates) < 3 || updates[0].Phase != ProgressScanning ||
 				(updates[0].Percent != 0 && updates[0].Percent != -1) ||
-				updates[len(updates)-1] != (Progress{Percent: 100, Phase: ProgressComplete}) {
+				updates[len(updates)-1] != (Progress{Percent: 100, Phase: ProgressComplete, PhasePercent: 100}) {
 				t.Fatalf("unexpected progress: %+v", updates)
 			}
 			for i, update := range updates[:len(updates)-1] {
