@@ -22,7 +22,8 @@ const (
 	hzPerBin   = float64(sampleRate) / winSize
 )
 
-// Whistle is an audio candidate. Start and Duration are measured in seconds.
+// Whistle is an audio candidate. Start is measured in seconds from the start
+// of the video, and Duration spans the merged blasts in seconds.
 type Whistle struct {
 	Start      float64
 	Duration   float64

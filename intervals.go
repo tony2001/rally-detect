@@ -15,15 +15,18 @@ const (
 type Rally struct {
 	Start     float64
 	End       float64
-	Source    string
-	AvgMotion float64
+	Source    string  // Signals used to detect the rally.
+	AvgMotion float64 // Average court motion over the interval.
 }
 
 // BreakKind identifies the heuristic used to classify a stoppage.
 type BreakKind string
 
 const (
-	Timeout  BreakKind = "timeout"
+	// Timeout marks an estimated team timeout.
+	Timeout BreakKind = "timeout"
+
+	// SetBreak marks an estimated break between sets.
 	SetBreak BreakKind = "set-break"
 )
 
@@ -32,7 +35,7 @@ type Break struct {
 	Kind       BreakKind
 	Start      float64
 	End        float64
-	BlastCount int
+	BlastCount int // Whistle blasts that started a timeout. Zero for a set break.
 }
 
 func motionInRange(motion []float64, start, end float64) []float64 {

@@ -1,4 +1,10 @@
-// Package rallydetect estimates volleyball rallies and breaks from match footage.
+// Package rallydetect estimates volleyball rallies, timeouts, and set breaks
+// from referee whistles and court motion in match footage.
+//
+// Call [Detect] with [DefaultOptions] to analyze the original video using
+// FFmpeg on PATH. The default mode attempts a sparse H.264 scan and falls back
+// to the full scan when needed. Supply Options.Court to analyze a known
+// court outline or Options.OnProgress to receive progress updates.
 package rallydetect
 
 import (
@@ -22,10 +28,10 @@ type Result struct {
 // Durations are in seconds and frequencies are in hertz.
 // Whistle band bounds round to the nearest FFT bins. The DC bin is ignored.
 type Options struct {
-	Court       []Point // Four perimeter-ordered corners. When set, the court defines the crop.
-	FastVideo   bool    // Try decoding only independent H.264 frames for court motion.
-	Sensitivity string
-	Crop        string // FFmpeg crop expression (w:h:x:y).
+	Court       []Point // Four perimeter-ordered corners of a convex court outline. Overrides Crop.
+	FastVideo   bool    // Try a sparse H.264 scan before the full scan.
+	Sensitivity string  // Whistle preset: low, medium, or high.
+	Crop        string  // FFmpeg crop expression (w:h:x:y).
 	MinHz       float64
 	MaxHz       float64
 	MinRally    float64
@@ -60,7 +66,9 @@ func ffmpegError(err error, stderr string) error {
 	return fmt.Errorf("ffmpeg: %w", err)
 }
 
-// Detect analyzes a video using FFmpeg on PATH. The caller can cancel work via ctx.
+// Detect analyzes a video with an audio track using FFmpeg on PATH. Returned
+// interval boundaries are approximate and measured from the start of the video.
+// Cancel ctx to stop analysis and return the context error.
 func Detect(ctx context.Context, videoPath string, options Options) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err

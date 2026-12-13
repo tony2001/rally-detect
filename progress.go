@@ -18,10 +18,18 @@ type Progress struct {
 }
 
 const (
-	ProgressScanning   = "scanning"
-	ProgressFallback   = "full-scan fallback"
+	// ProgressScanning is the initial audio and video scan.
+	ProgressScanning = "scanning"
+
+	// ProgressFallback is the full video scan after an unsuccessful sparse scan.
+	// PhasePercent restarts at zero when the duration is known.
+	ProgressFallback = "full-scan fallback"
+
+	// ProgressFinalizing is the calculation of rallies and breaks.
 	ProgressFinalizing = "finalizing"
-	ProgressComplete   = "complete"
+
+	// ProgressComplete indicates successful completion.
+	ProgressComplete = "complete"
 )
 
 type progressTrack int

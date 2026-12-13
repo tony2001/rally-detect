@@ -21,7 +21,8 @@ const (
 	frameH   = 72
 )
 
-// Point is a location in the original video, normalized to the frame width and height.
+// Point is a location in the original video frame. X and Y range from 0 to 1
+// and increase to the right and down from the upper-left corner.
 type Point struct {
 	X, Y float64
 }
