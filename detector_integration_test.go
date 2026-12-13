@@ -159,15 +159,45 @@ func TestDetectUsesDefaultVideoTrack(t *testing.T) {
 			t.Fatalf("generate sparse-tail fixture: %v\n%s", err, output)
 		}
 
+		mkv := filepath.Join(t.TempDir(), "sparse-tail.mkv")
+		cmd = exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-i", sparseTail,
+			"-map", "0", "-c", "copy", mkv)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("remux sparse-tail fixture: %v\n%s", err, output)
+		}
+
+		for _, path := range []string{sparseTail, mkv} {
+			t.Run(filepath.Ext(path), func(t *testing.T) {
+				opts := DefaultOptions()
+				opts.ServeDelay = 5
+				result, err := Detect(ctx, path, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result.FastVideoUsed || len(result.Rallies) != 1 || result.Rallies[0].End < 16 {
+					t.Fatalf("FastVideoUsed = %t, rallies = %+v, want the full scan to find the rally through at least 16s",
+						result.FastVideoUsed, result.Rallies)
+				}
+			})
+		}
+	})
+
+	t.Run("complete Matroska scan", func(t *testing.T) {
+		mkv := filepath.Join(t.TempDir(), "complete.mkv")
+		cmd := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-i", video,
+			"-map", "0:v:1", "-map", "0:a", "-c", "copy", mkv)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("remux complete fixture: %v\n%s", err, output)
+		}
+
 		opts := DefaultOptions()
 		opts.ServeDelay = 5
-		result, err := Detect(ctx, sparseTail, opts)
+		result, err := Detect(ctx, mkv, opts)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if result.FastVideoUsed || len(result.Rallies) != 1 || result.Rallies[0].End < 16 {
-			t.Fatalf("FastVideoUsed = %t, rallies = %+v, want the full scan to find the rally through at least 16s",
-				result.FastVideoUsed, result.Rallies)
+		if !result.FastVideoUsed || len(result.Rallies) != 1 {
+			t.Fatalf("FastVideoUsed = %t, rallies = %+v, want the fast scan and one rally", result.FastVideoUsed, result.Rallies)
 		}
 	})
 

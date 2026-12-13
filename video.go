@@ -351,7 +351,7 @@ func summarizeMotion(rawDiffs []float64) ([]float64, float64) {
 func fastScanNeedsFallback(ctx context.Context, videoPath string, scan motionScan, audioDuration float64) bool {
 	const tolerance = 2.0 // A sparse scan can end near the last IDR.
 	scanEnd := float64(len(scan.diffs)) / videoFPS
-	if videoEnd, ok := selectedVideoEnd(ctx, videoPath, scan.videoStream); ok {
+	if videoEnd, ok := videoCoverageEnd(ctx, videoPath, scan.videoStream); ok {
 		return math.Abs(scanEnd-videoEnd) > tolerance
 	}
 
@@ -359,14 +359,14 @@ func fastScanNeedsFallback(ctx context.Context, videoPath string, scan motionSca
 	return math.Abs(scanEnd-audioDuration) > tolerance
 }
 
-func selectedVideoEnd(ctx context.Context, videoPath, stream string) (float64, bool) {
+func videoCoverageEnd(ctx context.Context, videoPath, stream string) (float64, bool) {
 	if stream == "" {
 		return 0, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-select_streams", stream,
-		"-show_entries", "stream=start_time,duration:format=start_time", "-of", "json", "-i", videoPath).Output()
+		"-show_entries", "stream=start_time,duration:format=start_time,duration", "-of", "json", "-i", videoPath).Output()
 	if err != nil {
 		return 0, false
 	}
@@ -377,7 +377,8 @@ func selectedVideoEnd(ctx context.Context, videoPath, stream string) (float64, b
 			Duration string `json:"duration"`
 		} `json:"streams"`
 		Format struct {
-			Start string `json:"start_time"`
+			Start    string `json:"start_time"`
+			Duration string `json:"duration"`
 		} `json:"format"`
 	}
 	if err := json.Unmarshal(out, &metadata); err != nil || len(metadata.Streams) != 1 {
@@ -386,9 +387,15 @@ func selectedVideoEnd(ctx context.Context, videoPath, stream string) (float64, b
 	videoStart, startErr := strconv.ParseFloat(metadata.Streams[0].Start, 64)
 	videoDuration, durationErr := strconv.ParseFloat(metadata.Streams[0].Duration, 64)
 	mediaStart, mediaErr := strconv.ParseFloat(metadata.Format.Start, 64)
-	if startErr != nil || durationErr != nil || mediaErr != nil || !(videoDuration > 0) {
-		return 0, false
+	if startErr == nil && durationErr == nil && mediaErr == nil && videoDuration > 0 {
+		end := videoStart - mediaStart + videoDuration
+		if end > 0 && end <= math.MaxFloat64 {
+			return end, true
+		}
 	}
-	end := videoStart - mediaStart + videoDuration
-	return end, end > 0 && end <= math.MaxFloat64
+
+	// The container can outlast the selected video. Use its duration as a
+	// conservative coverage estimate when the track omits a duration.
+	duration, err := strconv.ParseFloat(metadata.Format.Duration, 64)
+	return duration, err == nil && duration > 0 && duration <= math.MaxFloat64
 }
