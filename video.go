@@ -91,23 +91,25 @@ func cross(a, b, p Point) float64 {
 type motionScan struct {
 	diffs       []float64
 	regroupEnds []float64
-	log         string
 	videoStream string
+}
+
+func motionFilter(crop string, fps int) string {
+	return fmt.Sprintf("fps=%d:start_time=0,crop=%s,scale=%d:%d:flags=fast_bilinear,format=gray",
+		fps, crop, frameW, frameH)
 }
 
 func extractMotion(ctx context.Context, videoPath string, region motionRegion, progress *progressReport) (motionScan, error) {
 	// Drop non-reference frames before scaling and cropping.
-	vf := fmt.Sprintf("fps=%d:start_time=0,crop=%s,scale=%d:%d:flags=fast_bilinear,format=gray",
-		videoFPS, region.crop, frameW, frameH)
-
 	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
 		"-skip_frame", "noref",
 		"-i", videoPath,
 		"-an", "-sn", "-dn",
-		"-vf", vf,
+		"-vf", motionFilter(region.crop, videoFPS),
 		"-f", "rawvideo", "-pix_fmt", "gray", "-")
 
-	return readMotion(cmd, region, videoFPS, progress)
+	var decodeLog bytes.Buffer
+	return readMotion(cmd, &decodeLog, region, videoFPS, progress)
 }
 
 func extractFastMotion(ctx context.Context, videoPath string, region motionRegion, progress *progressReport) (motionScan, error) {
@@ -119,23 +121,23 @@ func extractFastMotion(ctx context.Context, videoPath string, region motionRegio
 	input := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "info", "-nostats", "-xerror",
 		"-i", videoPath, "-an", "-sn", "-dn", "-c:v", "copy", "-bsf:v", idrFilter,
 		"-avoid_negative_ts", "disabled", "-f", "nut", "-")
-	var stderr bytes.Buffer
-	input.Stderr = &stderr
+	var packetLog bytes.Buffer
+	input.Stderr = &packetLog
 	packets, err := input.StdoutPipe()
 	if err != nil {
 		return motionScan{}, err
 	}
 	if err := input.Start(); err != nil {
-		return motionScan{}, ffmpegError(err, stderr.String())
+		return motionScan{}, ffmpegError(err, packetLog.String())
 	}
 
-	vf := fmt.Sprintf("showinfo=checksum=0,fps=1:start_time=0,crop=%s,scale=%d:%d:flags=fast_bilinear,format=gray",
-		region.crop, frameW, frameH)
+	vf := "showinfo=checksum=0," + motionFilter(region.crop, 1)
 	// Keep timestamps in the input media timeline through the packet pipe.
 	decode := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "info", "-xerror", "-copyts",
 		"-f", "nut", "-i", "-", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "gray", "-")
 	decode.Stdin = packets
-	scan, decodeErr := readMotion(decode, region, 1, progress)
+	var decodeLog bytes.Buffer
+	scan, decodeErr := readMotion(decode, &decodeLog, region, 1, progress)
 	if decodeErr != nil {
 		cancel()
 	}
@@ -145,12 +147,12 @@ func extractFastMotion(ctx context.Context, videoPath string, region motionRegio
 		return motionScan{}, decodeErr
 	}
 	if inputErr != nil {
-		return motionScan{}, ffmpegError(inputErr, stderr.String())
+		return motionScan{}, ffmpegError(inputErr, packetLog.String())
 	}
-	if !hasDenseKeyframes(scan.log) {
+	if !hasDenseKeyframes(decodeLog.String()) {
 		return motionScan{}, fmt.Errorf("independent video frames are too sparse")
 	}
-	if match := copiedVideoStreamRE.FindStringSubmatch(stderr.String()); len(match) > 0 {
+	if match := copiedVideoStreamRE.FindStringSubmatch(packetLog.String()); len(match) > 0 {
 		scan.videoStream = match[1]
 	}
 
@@ -187,9 +189,8 @@ func hasDenseKeyframes(log string) bool {
 	return true
 }
 
-func readMotion(cmd *exec.Cmd, region motionRegion, fps int, progress *progressReport) (motionScan, error) {
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+func readMotion(cmd *exec.Cmd, stderr *bytes.Buffer, region motionRegion, fps int, progress *progressReport) (motionScan, error) {
+	cmd.Stderr = stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return motionScan{}, err
@@ -247,7 +248,6 @@ func readMotion(cmd *exec.Cmd, region motionRegion, fps int, progress *progressR
 		return motionScan{}, readErr
 	}
 	scan.regroupEnds = courtRegroupEnds(farFrames, region.farPixels)
-	scan.log = stderr.String()
 	return scan, nil
 }
 
