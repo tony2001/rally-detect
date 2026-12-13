@@ -348,15 +348,15 @@ func summarizeMotion(rawDiffs []float64) ([]float64, float64) {
 	return smoothed, activeThresh
 }
 
-func fastScanNeedsFallback(ctx context.Context, videoPath string, scan motionScan, audioDuration float64) bool {
+func fastScanHasEnoughCoverage(ctx context.Context, videoPath string, scan motionScan, audioDuration float64) bool {
 	const tolerance = 2.0 // A sparse scan can end near the last IDR.
 	scanEnd := float64(len(scan.diffs)) / videoFPS
-	if videoEnd, ok := videoCoverageEnd(ctx, videoPath, scan.videoStream); ok {
-		return math.Abs(scanEnd-videoEnd) > tolerance
+	videoEnd, ok := videoCoverageEnd(ctx, videoPath, scan.videoStream)
+	if !ok {
+		// Use audio as an estimate when the video duration is unavailable.
+		videoEnd = audioDuration
 	}
-
-	// Use audio as an estimate when the video duration is unavailable.
-	return math.Abs(scanEnd-audioDuration) > tolerance
+	return math.Abs(scanEnd-videoEnd) <= tolerance
 }
 
 func videoCoverageEnd(ctx context.Context, videoPath, stream string) (float64, bool) {

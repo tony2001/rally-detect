@@ -139,7 +139,7 @@ func TestDetectUsesDefaultVideoTrack(t *testing.T) {
 			t.Fatalf("FastVideoUsed = %t, rallies = %+v, want the fast scan and one rally", result.FastVideoUsed, result.Rallies)
 		}
 		incomplete := motionScan{diffs: make([]float64, 13*videoFPS), videoStream: "1"}
-		if !fastScanNeedsFallback(ctx, shorter, incomplete, 10) {
+		if fastScanHasEnoughCoverage(ctx, shorter, incomplete, 10) {
 			t.Fatal("an incomplete scan should fall back to the full video scan")
 		}
 	})

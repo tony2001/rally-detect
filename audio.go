@@ -94,9 +94,24 @@ func scanWhistles(ctx context.Context, input io.Reader, cfg preset, minHz, maxHz
 		maxQuietSamples = 80 * sampleRate / 1000
 		mergeGapSamples = 1500 * sampleRate / 1000
 	)
-	type segment struct{ start, end int64 }
-	var segments []segment
+	var whistles []Whistle
+	var mergedStart, lastBlastEnd int64
 	segStart, segLast := int64(-1), int64(-1)
+	finishBlast := func() {
+		start := segStart
+		segStart = -1
+		if start < 0 || segLast-start < cfg.MinSamples {
+			return
+		}
+		if len(whistles) == 0 || start-lastBlastEnd > mergeGapSamples {
+			mergedStart = start
+			whistles = append(whistles, Whistle{Start: float64(start) / sampleRate})
+		}
+		lastBlastEnd = segLast
+		last := &whistles[len(whistles)-1]
+		last.Duration = float64(segLast-mergedStart) / sampleRate
+		last.BlastCount++
+	}
 
 	var pcm [winSize * 2]byte
 	var frame [winSize]float64
@@ -145,37 +160,13 @@ func scanWhistles(ctx context.Context, input io.Reader, cfg preset, minHz, maxHz
 			}
 			segLast = pos
 		} else if segStart >= 0 && pos-segLast > maxQuietSamples {
-			if segLast-segStart >= cfg.MinSamples {
-				segments = append(segments, segment{start: segStart, end: segLast})
-			}
-			segStart = -1
+			finishBlast()
 		}
 
 		// Retain the overlap and read only the next hop.
 		copy(pcm[:], pcm[2*hopSize:])
 		next = pcm[2*(winSize-hopSize):]
 	}
-	if segStart >= 0 && segLast-segStart >= cfg.MinSamples {
-		segments = append(segments, segment{start: segStart, end: segLast})
-	}
-
-	var whistles []Whistle
-	var merged segment
-	for _, seg := range segments {
-		if len(whistles) > 0 && seg.start-merged.end <= mergeGapSamples {
-			merged.end = seg.end
-			last := &whistles[len(whistles)-1]
-			last.Duration = float64(merged.end-merged.start) / sampleRate
-			last.BlastCount++
-			continue
-		}
-
-		merged = seg
-		whistles = append(whistles, Whistle{
-			Start:      float64(seg.start) / sampleRate,
-			Duration:   float64(seg.end-seg.start) / sampleRate,
-			BlastCount: 1,
-		})
-	}
+	finishBlast()
 	return whistles, float64(samplesRead) / sampleRate, nil
 }

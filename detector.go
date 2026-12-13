@@ -102,13 +102,11 @@ func Detect(ctx context.Context, videoPath string, options Options) (Result, err
 
 	var whistles []Whistle
 	var audioDuration float64
-	var scan motionScan
-	var fastVideoUsed bool
 	workCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
-	var wg sync.WaitGroup
-	wg.Go(func() {
+	var audio sync.WaitGroup
+	audio.Go(func() {
 		var err error
 		whistles, audioDuration, err = extractWhistles(workCtx, videoPath, cfg, options.MinHz, options.MaxHz, progress)
 		if err != nil {
@@ -117,50 +115,37 @@ func Detect(ctx context.Context, videoPath string, options Options) (Result, err
 		}
 		progress.finishTrack(progressAudio)
 	})
-	wg.Go(func() {
-		var err error
+
+	var scan motionScan
+	var fastVideoUsed bool
+	if options.FastVideo {
+		scan, err = extractFastMotion(workCtx, videoPath, region, progress)
+		if err == nil {
+			progress.finishTrack(progressVideo)
+			audio.Wait()
+			if workCtx.Err() == nil {
+				fastVideoUsed = fastScanHasEnoughCoverage(workCtx, videoPath, scan, audioDuration)
+			}
+		}
+	}
+	if !fastVideoUsed && workCtx.Err() == nil {
 		if options.FastVideo {
-			fastScan, fastErr := extractFastMotion(workCtx, videoPath, region, progress)
-			if fastErr == nil {
-				scan = fastScan
-				fastVideoUsed = true
-				progress.finishTrack(progressVideo)
-				return
-			}
-			if workCtx.Err() != nil {
-				return
-			}
 			progress.phase(ProgressFallback)
 		}
 		scan, err = extractMotion(workCtx, videoPath, region, progress)
 		if err != nil {
 			cancel(fmt.Errorf("video: %w", err))
-			return
+		} else {
+			progress.finishTrack(progressVideo)
 		}
-		progress.finishTrack(progressVideo)
-	})
-	wg.Wait()
+	}
+	audio.Wait()
 
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
 	if err := context.Cause(workCtx); err != nil {
 		return Result{}, err
-	}
-	if fastVideoUsed && fastScanNeedsFallback(ctx, videoPath, scan, audioDuration) {
-		if err := ctx.Err(); err != nil {
-			return Result{}, err
-		}
-		progress.phase(ProgressFallback)
-		var err error
-		scan, err = extractMotion(ctx, videoPath, region, progress)
-		if ctx.Err() != nil {
-			return Result{}, ctx.Err()
-		}
-		if err != nil {
-			return Result{}, fmt.Errorf("video: %w", err)
-		}
-		fastVideoUsed = false
 	}
 	progress.phase(ProgressFinalizing)
 	result := summarizeDetection(whistles, scan, fastVideoUsed, options)
