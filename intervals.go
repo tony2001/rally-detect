@@ -193,12 +193,12 @@ func breaksFromWhistles(whistles []Whistle, rallies []Rally, motion []float64, t
 	var breaks []Break
 	for i := 0; i+1 < len(whistles); i++ {
 		w, next := whistles[i], whistles[i+1]
-		gap := next.Start - w.Start
+		gapSamples := int64(math.Round((next.Start - w.Start) * sampleRate))
 		b := Break{Start: w.Start, End: next.Start}
 		switch {
-		case gap > 100:
+		case gapSamples > 100*sampleRate:
 			b.Kind = SetBreak
-		case gap >= 28 && gap <= 95 && (w.BlastCount >= 2 || w.Duration >= 0.85):
+		case gapSamples >= 28*sampleRate && gapSamples <= 95*sampleRate && (w.BlastCount >= 2 || w.Duration >= 0.85):
 			b.Kind, b.BlastCount = Timeout, w.BlastCount
 		default:
 			continue

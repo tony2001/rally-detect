@@ -197,6 +197,41 @@ func TestBreaksFromWhistles(t *testing.T) {
 	}
 }
 
+func TestBreaksFromWhistlesGapBoundaries(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		start, end float64
+		want       BreakKind
+	}{
+		{name: "below timeout minimum", start: 4.12, end: 32.10},
+		{name: "at timeout minimum", start: 4.12, end: 32.12, want: Timeout},
+		{name: "at timeout maximum", start: 33.08, end: 128.08, want: Timeout},
+		{name: "above timeout maximum", start: 33.08, end: 128.10},
+		{name: "at set-break threshold", start: 28.02, end: 128.02},
+		{name: "above set-break threshold", start: 28.02, end: 128.04, want: SetBreak},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			motion := make([]float64, int(tc.end+7)*videoFPS)
+			for i := int(math.Ceil((tc.end + 1) * videoFPS)); i < len(motion); i++ {
+				motion[i] = 2
+			}
+			whistles := []Whistle{{Start: tc.start, BlastCount: 2}, {Start: tc.end}}
+			got := breaksFromWhistles(whistles, nil, motion, 1, 0)
+			if tc.want == "" {
+				if len(got) != 0 {
+					t.Fatalf("breaks = %+v, want none", got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0].Kind != tc.want {
+				t.Fatalf("breaks = %+v, want one %s", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDetectRejectsInvalidOptions(t *testing.T) {
 	t.Parallel()
 
