@@ -1,0 +1,186 @@
+package rallydetect
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"math"
+	"slices"
+	"strings"
+	"testing"
+	"testing/iotest"
+)
+
+func TestScanWhistlesWithFragmentedReads(t *testing.T) {
+	t.Parallel()
+
+	const samples = sampleRate*7/5 + 73
+	pcm := make([]byte, samples*2)
+	for i := range samples {
+		if i >= sampleRate/5 && i < sampleRate*3/5 || i >= sampleRate {
+			sample := int16(16000 * math.Sin(2*math.Pi*4000*float64(i)/sampleRate))
+			binary.LittleEndian.PutUint16(pcm[2*i:], uint16(sample))
+		}
+	}
+
+	reader := iotest.OneByteReader(bytes.NewReader(pcm))
+	whistles, duration, err := scanWhistles(t.Context(), reader, presets["medium"], 2400, 4400)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := float64(samples) / sampleRate; duration != want {
+		t.Fatalf("audio duration = %v, want %v", duration, want)
+	}
+	if len(whistles) != 1 || whistles[0].BlastCount != 2 {
+		t.Fatalf("whistles = %+v, want one whistle with two blasts", whistles)
+	}
+	if w := whistles[0]; math.Abs(w.Start-0.2) > 0.04 || math.Abs(w.Start+w.Duration-1.4) > 0.04 {
+		t.Fatalf("whistle = %+v, want interval near 0.2 to 1.4 seconds", w)
+	}
+}
+
+func TestScanWhistlesRejectsPartialSample(t *testing.T) {
+	t.Parallel()
+
+	_, _, err := scanWhistles(t.Context(), bytes.NewReader(make([]byte, winSize*2+1)), presets["medium"], 2400, 4400)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("got %v, want %v", err, io.ErrUnexpectedEOF)
+	}
+}
+
+func TestScanWhistlesCanceled(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, _, err := scanWhistles(ctx, iotest.ErrReader(io.ErrNoProgress), presets["medium"], 2400, 4400)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want %v", err, context.Canceled)
+	}
+}
+
+func TestCourtMotionRegion(t *testing.T) {
+	t.Parallel()
+
+	corners := []Point{{X: 0.1, Y: 0.2}, {X: 0.8, Y: 0.2}, {X: 0.9, Y: 0.8}, {X: 0.2, Y: 0.8}}
+	region, err := courtMotionRegion("unused", corners)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Reverse(corners)
+	reversed, err := courtMotionRegion("unused", corners)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if region.crop == "unused" || len(region.farPixels) == 0 || len(region.farPixels) >= len(region.pixels) {
+		t.Fatal("expected a court crop with a nonempty far-court subset")
+	}
+	if reversed.crop != region.crop || !slices.Equal(reversed.pixels, region.pixels) || !slices.Equal(reversed.farPixels, region.farPixels) {
+		t.Fatal("reversing corner order changed the court region")
+	}
+
+	corners[1], corners[2] = corners[2], corners[1]
+	if _, err := courtMotionRegion("unused", corners); err == nil {
+		t.Fatal("expected an error for crossing court edges")
+	}
+}
+
+func TestHasDenseKeyframes(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		log  string
+		want bool
+	}{
+		{name: "dense", log: "pts_time:0.1\npts_time:1\npts_time:2.5", want: true},
+		{name: "sparse", log: "pts_time:0\npts_time:1.6"},
+		{name: "duplicate", log: "pts_time:1\npts_time:1"},
+		{name: "malformed", log: "pts_time:0\npts_time:N/A"},
+		{name: "one frame", log: "pts_time:0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasDenseKeyframes(tc.log); got != tc.want {
+				t.Fatalf("hasDenseKeyframes(%q) = %t, want %t", tc.log, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBreaksFromWhistles(t *testing.T) {
+	t.Parallel()
+
+	whistles := []Whistle{{Start: 2, BlastCount: 2}, {Start: 34}, {Start: 144}}
+	motion := make([]float64, 155*videoFPS)
+	for _, start := range []int{35, 145} {
+		for i := start * videoFPS; i < (start+5)*videoFPS; i++ {
+			motion[i] = 2
+		}
+	}
+	want := []Break{
+		{Kind: Timeout, Start: 2, End: 34, BlastCount: 2},
+		{Kind: SetBreak, Start: 34, End: 144},
+	}
+	if got := breaksFromWhistles(whistles, nil, motion, 1, 0); !slices.Equal(got, want) {
+		t.Fatalf("breaks = %+v, want %+v", got, want)
+	}
+	rallies := []Rally{{Start: 1, End: 5}}
+	if got := breaksFromWhistles(whistles, rallies, motion, 1, 0); !slices.Equal(got, want[1:]) {
+		t.Fatalf("breaks with an ongoing rally = %+v, want %+v", got, want[1:])
+	}
+}
+
+func TestDetectRejectsInvalidOptions(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		change func(*Options)
+	}{
+		{name: "sensitivity", change: func(o *Options) { o.Sensitivity = "unknown" }},
+		{name: "whistle frequencies", change: func(o *Options) { o.MaxHz = o.MinHz }},
+		{name: "rally durations", change: func(o *Options) { o.MaxRally = math.Inf(1) }},
+		{name: "serve delay", change: func(o *Options) { o.ServeDelay = -2 }},
+		{name: "motion scale", change: func(o *Options) { o.MotionScale = math.NaN() }},
+		{name: "court", change: func(o *Options) { o.Court = []Point{{X: 0.5, Y: 0.5}} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := DefaultOptions()
+			tc.change(&opts)
+			_, err := Detect(t.Context(), "unused.mp4", opts)
+			if err == nil || !strings.Contains(err.Error(), tc.name) {
+				t.Fatalf("Detect error = %v, want error about %s", err, tc.name)
+			}
+		})
+	}
+}
+
+func TestSummarizeDetectionRecoversFastRally(t *testing.T) {
+	t.Parallel()
+
+	opts := DefaultOptions()
+	opts.ServeDelay = 0
+	diffs := make([]float64, 64)
+	for i := range diffs {
+		diffs[i] = 1
+		if i >= 10 && i < 14 || i >= 26 && i < 32 {
+			diffs[i] = 9
+		}
+	}
+	whistles := []Whistle{{Start: 2}, {Start: 12}}
+	scan := motionScan{diffs: diffs}
+	base := summarizeDetection(slices.Clone(whistles), scan, false, opts)
+	fast := summarizeDetection(whistles, scan, true, opts)
+	if len(base.Rallies) != 1 || len(fast.Rallies) != 2 {
+		t.Fatalf("base rallies = %+v, fast rallies = %+v, want one and two", base.Rallies, fast.Rallies)
+	}
+	if got := fast.Rallies[0]; got.Start != 2 || got.End != 7 {
+		t.Fatalf("recovered rally = %+v, want 2 to 7 seconds", got)
+	}
+	if fast.Rallies[1] != base.Rallies[0] {
+		t.Fatalf("original rally changed from %+v to %+v", base.Rallies[0], fast.Rallies[1])
+	}
+}
