@@ -763,10 +763,10 @@ func breaksFromWhistles(whistles []Whistle, rallies []Rally, motion []float64, t
 		if !breakHasCourtPause(motion, threshold, b.Start, b.End, serveDelay) {
 			continue
 		}
-		insideRally := slices.ContainsFunc(rallies, func(r Rally) bool {
-			return r.Start <= b.Start && b.Start < r.End
+		overlapsRally := slices.ContainsFunc(rallies, func(r Rally) bool {
+			return r.Start < b.End && b.Start < r.End
 		})
-		if !insideRally {
+		if !overlapsRally {
 			breaks = append(breaks, b)
 		}
 	}

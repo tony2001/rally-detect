@@ -127,12 +127,23 @@ func TestBreaksFromWhistles(t *testing.T) {
 		{Kind: Timeout, Start: 2, End: 34, BlastCount: 2},
 		{Kind: SetBreak, Start: 34, End: 144},
 	}
-	if got := breaksFromWhistles(whistles, nil, motion, 1, 0); !slices.Equal(got, want) {
-		t.Fatalf("breaks = %+v, want %+v", got, want)
-	}
-	rallies := []Rally{{Start: 1, End: 5}}
-	if got := breaksFromWhistles(whistles, rallies, motion, 1, 0); !slices.Equal(got, want[1:]) {
-		t.Fatalf("breaks with an ongoing rally = %+v, want %+v", got, want[1:])
+	for _, tc := range []struct {
+		name    string
+		rallies []Rally
+		want    []Break
+	}{
+		{name: "no rallies", want: want},
+		{name: "rally already in progress", rallies: []Rally{{Start: 1, End: 5}}, want: want[1:]},
+		{name: "rally inside timeout", rallies: []Rally{{Start: 7, End: 12}}, want: want[1:]},
+		{name: "rally ends at timeout start", rallies: []Rally{{Start: 0, End: 2}}, want: want},
+		{name: "rally starts at timeout end", rallies: []Rally{{Start: 34, End: 39}}, want: want[:1]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := breaksFromWhistles(whistles, tc.rallies, motion, 1, 0)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("breaks = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 
