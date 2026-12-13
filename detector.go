@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/madelynnblue/go-dsp/fft"
 )
@@ -80,6 +81,19 @@ type Point struct {
 	X, Y float64
 }
 
+// Progress describes the estimated completion of a detection run.
+type Progress struct {
+	Percent int    // 0 to 100, or -1 when the duration is unknown.
+	Phase   string // One of the Progress phase constants.
+}
+
+const (
+	ProgressScanning   = "scanning"
+	ProgressFallback   = "full-scan fallback"
+	ProgressFinalizing = "finalizing"
+	ProgressComplete   = "complete"
+)
+
 // Options configures detection. Start with DefaultOptions and override fields as needed.
 // Durations are in seconds and frequencies are in hertz.
 type Options struct {
@@ -93,6 +107,10 @@ type Options struct {
 	MaxRally    float64
 	ServeDelay  float64 // Seconds from the whistle to the estimated serve, or -1 to estimate from motion.
 	MotionScale float64 // Court motion threshold multiplier.
+
+	// OnProgress receives serial updates during Detect. It can be called from
+	// a worker goroutine and should return promptly. Nil disables reporting.
+	OnProgress func(Progress) `json:"-" xml:"-"`
 }
 
 // DefaultOptions returns the detector's default settings.
@@ -122,7 +140,7 @@ var presets = map[string]preset{
 	"high":   {Ratio: 1.8, Energy: 0.12, MinDur: 0.16},
 }
 
-func extractWhistles(ctx context.Context, videoPath string, cfg preset, minHz, maxHz float64) ([]Whistle, float64, error) {
+func extractWhistles(ctx context.Context, videoPath string, cfg preset, minHz, maxHz float64, progress *progressReport) ([]Whistle, float64, error) {
 	processCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -139,7 +157,7 @@ func extractWhistles(ctx context.Context, videoPath string, cfg preset, minHz, m
 		return nil, 0, ffmpegError(err, stderr.String())
 	}
 
-	whistles, duration, readErr := scanWhistles(ctx, bufio.NewReader(stdout), cfg, minHz, maxHz)
+	whistles, duration, readErr := scanWhistles(ctx, bufio.NewReader(stdout), cfg, minHz, maxHz, progress)
 	if readErr != nil {
 		cancel()
 	}
@@ -156,7 +174,7 @@ func extractWhistles(ctx context.Context, videoPath string, cfg preset, minHz, m
 	return whistles, duration, nil
 }
 
-func scanWhistles(ctx context.Context, input io.Reader, cfg preset, minHz, maxHz float64) ([]Whistle, float64, error) {
+func scanWhistles(ctx context.Context, input io.Reader, cfg preset, minHz, maxHz float64, progress *progressReport) ([]Whistle, float64, error) {
 	hzPerBin := float64(sampleRate) / float64(winSize)
 	minBin := int(math.Round(minHz / hzPerBin))
 	maxBin := int(math.Round(maxHz / hzPerBin))
@@ -190,6 +208,9 @@ func scanWhistles(ctx context.Context, input io.Reader, cfg preset, minHz, maxHz
 			return nil, 0, fmt.Errorf("read PCM: %w", err)
 		}
 
+		if progress != nil && pos%(10*hopSize) == 0 {
+			progress.advance(progressAudio, float64(samplesRead)/sampleRate)
+		}
 		t := float64(pos) / sampleRate
 		for i := range frame {
 			sample := int16(binary.LittleEndian.Uint16(pcm[2*i:]))
@@ -314,7 +335,7 @@ type motionScan struct {
 	log         string
 }
 
-func extractMotion(ctx context.Context, videoPath string, region motionRegion) (motionScan, error) {
+func extractMotion(ctx context.Context, videoPath string, region motionRegion, progress *progressReport) (motionScan, error) {
 	// Drop non-reference frames before scaling and cropping.
 	vf := fmt.Sprintf("fps=%d,crop=%s,scale=%d:%d:flags=fast_bilinear,format=gray",
 		videoFPS, region.crop, frameW, frameH)
@@ -326,10 +347,10 @@ func extractMotion(ctx context.Context, videoPath string, region motionRegion) (
 		"-vf", vf,
 		"-f", "rawvideo", "-pix_fmt", "gray", "-")
 
-	return readMotion(cmd, region, videoFPS)
+	return readMotion(cmd, region, videoFPS, progress)
 }
 
-func extractFastMotion(ctx context.Context, videoPath string, region motionRegion) (motionScan, error) {
+func extractFastMotion(ctx context.Context, videoPath string, region motionRegion, progress *progressReport) (motionScan, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -352,7 +373,7 @@ func extractFastMotion(ctx context.Context, videoPath string, region motionRegio
 	decode := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "info", "-xerror",
 		"-f", "nut", "-i", "-", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "gray", "-")
 	decode.Stdin = packets
-	scan, decodeErr := readMotion(decode, region, 1)
+	scan, decodeErr := readMotion(decode, region, 1, progress)
 	if decodeErr != nil {
 		cancel()
 	}
@@ -399,7 +420,7 @@ func hasDenseKeyframes(log string) bool {
 	return true
 }
 
-func readMotion(cmd *exec.Cmd, region motionRegion, fps int) (motionScan, error) {
+func readMotion(cmd *exec.Cmd, region motionRegion, fps int, progress *progressReport) (motionScan, error) {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
@@ -430,6 +451,7 @@ func readMotion(cmd *exec.Cmd, region motionRegion, fps int) (motionScan, error)
 			break
 		}
 		frame := len(scan.diffs)
+		progress.advance(progressVideo, float64(frame+1)/float64(fps))
 		if frame == 0 {
 			scan.diffs = append(scan.diffs, 0)
 		} else {
@@ -741,6 +763,87 @@ func breaksFromWhistles(whistles []Whistle, rallies []Rally, motion []float64, t
 	return breaks
 }
 
+type progressTrack int
+
+const (
+	progressAudio progressTrack = iota
+	progressVideo
+)
+
+type progressReport struct {
+	callback func(Progress)
+	duration float64
+
+	mu        sync.Mutex
+	processed [2]float64
+	update    Progress
+	last      time.Time
+}
+
+func newProgressReport(ctx context.Context, videoPath string, callback func(Progress)) *progressReport {
+	if callback == nil {
+		return nil
+	}
+
+	// Duration metadata is optional. A failed probe leaves progress indeterminate.
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(probeCtx, "ffprobe", "-v", "error", "-show_entries", "format=duration",
+		"-of", "default=noprint_wrappers=1:nokey=1", "-i", videoPath).Output()
+	duration, parseErr := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+	percent := 0
+	if err != nil || parseErr != nil || !(duration > 0 && duration <= math.MaxFloat64) {
+		duration = 0
+		percent = -1
+	}
+	return &progressReport{callback: callback, duration: duration, update: Progress{Percent: percent}}
+}
+
+func (p *progressReport) phase(phase string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.update.Phase = phase
+	if phase == ProgressFallback {
+		p.processed[progressVideo] = 0
+	}
+	if phase == ProgressFinalizing && p.duration > 0 {
+		p.update.Percent = 99
+	}
+	if phase == ProgressComplete {
+		p.update.Percent = 100
+	}
+	p.emit()
+}
+
+func (p *progressReport) advance(track progressTrack, seconds float64) {
+	if p == nil || p.duration == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.processed[track] = min(seconds, p.duration)
+	percent := min(99, int(100*(min(p.processed[progressAudio], p.processed[progressVideo])/p.duration)))
+	if percent > p.update.Percent && time.Since(p.last) >= 250*time.Millisecond {
+		p.update.Percent = percent
+		p.emit()
+	}
+}
+
+func (p *progressReport) finishTrack(track progressTrack) {
+	if p != nil {
+		p.advance(track, p.duration)
+	}
+}
+
+// emit is called with mu held so callbacks are serialized.
+func (p *progressReport) emit() {
+	p.last = time.Now()
+	p.callback(p.update)
+}
+
 // Detect analyzes a video using FFmpeg on PATH. The caller can cancel work via ctx.
 func Detect(ctx context.Context, videoPath string, options Options) (Result, error) {
 	if err := ctx.Err(); err != nil {
@@ -772,6 +875,12 @@ func Detect(ctx context.Context, videoPath string, options Options) (Result, err
 		return Result{}, err
 	}
 
+	progress := newProgressReport(ctx, videoPath, options.OnProgress)
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	progress.phase(ProgressScanning)
+
 	var whistles []Whistle
 	var audioDuration float64
 	var scan motionScan
@@ -782,25 +891,34 @@ func Detect(ctx context.Context, videoPath string, options Options) (Result, err
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		var err error
-		whistles, audioDuration, err = extractWhistles(workCtx, videoPath, cfg, options.MinHz, options.MaxHz)
+		whistles, audioDuration, err = extractWhistles(workCtx, videoPath, cfg, options.MinHz, options.MaxHz, progress)
 		if err != nil {
 			cancel(fmt.Errorf("audio: %w", err))
+			return
 		}
+		progress.finishTrack(progressAudio)
 	})
 	wg.Go(func() {
 		var err error
 		if options.FastVideo {
-			fastScan, fastErr := extractFastMotion(workCtx, videoPath, region)
+			fastScan, fastErr := extractFastMotion(workCtx, videoPath, region, progress)
 			if fastErr == nil {
 				scan = fastScan
 				fastVideoUsed = true
+				progress.finishTrack(progressVideo)
 				return
 			}
+			if workCtx.Err() != nil {
+				return
+			}
+			progress.phase(ProgressFallback)
 		}
-		scan, err = extractMotion(workCtx, videoPath, region)
+		scan, err = extractMotion(workCtx, videoPath, region, progress)
 		if err != nil {
 			cancel(fmt.Errorf("video: %w", err))
+			return
 		}
+		progress.finishTrack(progressVideo)
 	})
 	wg.Wait()
 
@@ -812,8 +930,9 @@ func Detect(ctx context.Context, videoPath string, options Options) (Result, err
 	}
 	if fastVideoUsed && math.Abs(float64(len(scan.diffs))/videoFPS-audioDuration) > 2 {
 		// A sparse scan can end near the last IDR. Larger discrepancies need a full scan.
+		progress.phase(ProgressFallback)
 		var err error
-		scan, err = extractMotion(ctx, videoPath, region)
+		scan, err = extractMotion(ctx, videoPath, region, progress)
 		if ctx.Err() != nil {
 			return Result{}, ctx.Err()
 		}
@@ -822,7 +941,13 @@ func Detect(ctx context.Context, videoPath string, options Options) (Result, err
 		}
 		fastVideoUsed = false
 	}
-	return summarizeDetection(whistles, scan, fastVideoUsed, options), nil
+	progress.phase(ProgressFinalizing)
+	result := summarizeDetection(whistles, scan, fastVideoUsed, options)
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	progress.phase(ProgressComplete)
+	return result, nil
 }
 
 func summarizeDetection(whistles []Whistle, scan motionScan, fastVideoUsed bool, options Options) Result {

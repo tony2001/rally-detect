@@ -4,6 +4,7 @@ package rallydetect
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -44,9 +45,21 @@ func TestDetectUsesDefaultVideoTrack(t *testing.T) {
 			opts := DefaultOptions()
 			opts.FastVideo = tc.fast
 			opts.ServeDelay = 5
+			var updates []Progress
+			opts.OnProgress = func(p Progress) { updates = append(updates, p) }
 			result, err := Detect(ctx, video, opts)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if len(updates) < 3 || updates[0].Phase != ProgressScanning ||
+				(updates[0].Percent != 0 && updates[0].Percent != -1) ||
+				updates[len(updates)-1] != (Progress{Percent: 100, Phase: ProgressComplete}) {
+				t.Fatalf("unexpected progress: %+v", updates)
+			}
+			for i, update := range updates[:len(updates)-1] {
+				if update.Percent < -1 || update.Percent >= 100 || update.Percent > updates[i+1].Percent {
+					t.Fatalf("unexpected progress: %+v", updates)
+				}
 			}
 			if result.FastVideoUsed != tc.fast {
 				t.Fatalf("FastVideoUsed = %t, want %t", result.FastVideoUsed, tc.fast)
@@ -59,4 +72,19 @@ func TestDetectUsesDefaultVideoTrack(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		opts := DefaultOptions()
+		opts.OnProgress = func(p Progress) {
+			if p.Phase == ProgressComplete {
+				t.Error("canceled detection reported completion")
+			}
+			cancel()
+		}
+		if _, err := Detect(ctx, video, opts); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Detect error = %v, want context.Canceled", err)
+		}
+	})
 }

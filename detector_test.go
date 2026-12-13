@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"io"
 	"math"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 func TestScanWhistlesWithFragmentedReads(t *testing.T) {
@@ -26,7 +29,7 @@ func TestScanWhistlesWithFragmentedReads(t *testing.T) {
 	}
 
 	reader := iotest.OneByteReader(bytes.NewReader(pcm))
-	whistles, duration, err := scanWhistles(t.Context(), reader, presets["medium"], 2400, 4400)
+	whistles, duration, err := scanWhistles(t.Context(), reader, presets["medium"], 2400, 4400, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +47,7 @@ func TestScanWhistlesWithFragmentedReads(t *testing.T) {
 func TestScanWhistlesRejectsPartialSample(t *testing.T) {
 	t.Parallel()
 
-	_, _, err := scanWhistles(t.Context(), bytes.NewReader(make([]byte, winSize*2+1)), presets["medium"], 2400, 4400)
+	_, _, err := scanWhistles(t.Context(), bytes.NewReader(make([]byte, winSize*2+1)), presets["medium"], 2400, 4400, nil)
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("got %v, want %v", err, io.ErrUnexpectedEOF)
 	}
@@ -56,7 +59,7 @@ func TestScanWhistlesCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	_, _, err := scanWhistles(ctx, iotest.ErrReader(io.ErrNoProgress), presets["medium"], 2400, 4400)
+	_, _, err := scanWhistles(ctx, iotest.ErrReader(io.ErrNoProgress), presets["medium"], 2400, 4400, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v, want %v", err, context.Canceled)
 	}
@@ -182,5 +185,65 @@ func TestSummarizeDetectionRecoversFastRally(t *testing.T) {
 	}
 	if fast.Rallies[1] != base.Rallies[0] {
 		t.Fatalf("original rally changed from %+v to %+v", base.Rallies[0], fast.Rallies[1])
+	}
+}
+
+func TestProgressReport(t *testing.T) {
+	t.Parallel()
+
+	var updates []Progress
+	report := progressReport{
+		duration: 100,
+		callback: func(p Progress) { updates = append(updates, p) },
+	}
+	report.phase(ProgressScanning)
+	report.advance(progressAudio, 80)
+	report.last = time.Time{}
+	report.advance(progressVideo, 50)
+	report.phase(ProgressFallback)
+	report.last = time.Time{}
+	report.advance(progressVideo, 20)
+	report.advance(progressVideo, 75)
+	report.phase(ProgressFinalizing)
+	report.phase(ProgressComplete)
+
+	want := []Progress{
+		{Percent: 0, Phase: ProgressScanning},
+		{Percent: 50, Phase: ProgressScanning},
+		{Percent: 50, Phase: ProgressFallback},
+		{Percent: 75, Phase: ProgressFallback},
+		{Percent: 99, Phase: ProgressFinalizing},
+		{Percent: 100, Phase: ProgressComplete},
+	}
+	if !slices.Equal(updates, want) {
+		t.Fatalf("progress = %+v, want %+v", updates, want)
+	}
+}
+
+func TestOptionsEncodingOmitsProgressCallback(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		marshal func(any) ([]byte, error)
+	}{
+		{name: "JSON", marshal: json.Marshal},
+		{name: "XML", marshal: xml.Marshal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := DefaultOptions()
+			want, err := tc.marshal(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts.OnProgress = func(Progress) {}
+			got, err := tc.marshal(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("encoded options = %s, want %s", got, want)
+			}
+		})
 	}
 }
