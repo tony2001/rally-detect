@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -26,6 +27,7 @@ const (
 	sampleRate = 16000
 	winSize    = 512 // 32ms window (31.25 Hz per FFT bin)
 	hopSize    = 320 // 20ms step (2x faster audio FFT, still 50 checks/sec)
+	hzPerBin   = float64(sampleRate) / winSize
 
 	videoFPS = 2   // 2 FPS (0.5s per tick) — plenty for 4s–35s rallies
 	frameW   = 128 // Smaller 128x72 grayscale frame = 9 KB per frame
@@ -96,6 +98,7 @@ const (
 
 // Options configures detection. Start with DefaultOptions and override fields as needed.
 // Durations are in seconds and frequencies are in hertz.
+// Whistle band bounds round to the nearest FFT bins. The DC bin is ignored.
 type Options struct {
 	Court       []Point // Four perimeter-ordered corners. When set, the court defines the crop.
 	FastVideo   bool    // Try decoding only independent H.264 frames for court motion.
@@ -177,9 +180,11 @@ func extractWhistles(ctx context.Context, videoPath string, cfg preset, minHz, m
 }
 
 func scanWhistles(ctx context.Context, input io.Reader, cfg preset, minHz, maxHz float64, progress *progressReport) ([]Whistle, float64, error) {
-	hzPerBin := float64(sampleRate) / float64(winSize)
-	minBin := int(math.Round(minHz / hzPerBin))
+	minBin := max(1, int(math.Round(minHz/hzPerBin)))
 	maxBin := int(math.Round(maxHz / hzPerBin))
+	// Include requested edge bins while keeping the usual background band.
+	firstBin := min(10, minBin)
+	lastBin := max(winSize/2-1, maxBin)
 
 	window := make([]float64, winSize)
 	for i := range window {
@@ -221,7 +226,7 @@ func scanWhistles(ctx context.Context, input io.Reader, cfg preset, minHz, maxHz
 
 		spectrum := fft.FFTReal(frame[:])
 		var inBand, outBand float64
-		for bin := 10; bin < winSize/2; bin++ {
+		for bin := firstBin; bin <= lastBin; bin++ {
 			mag := cmplx.Abs(spectrum[bin])
 			power := mag * mag
 			if bin >= minBin && bin <= maxBin {
@@ -335,6 +340,7 @@ type motionScan struct {
 	diffs       []float64
 	regroupEnds []float64
 	log         string
+	videoStream string
 }
 
 func extractMotion(ctx context.Context, videoPath string, region motionRegion, progress *progressReport) (motionScan, error) {
@@ -358,7 +364,7 @@ func extractFastMotion(ctx context.Context, videoPath string, region motionRegio
 
 	// Keep independently decodable H.264 IDR pictures and their parameter sets.
 	const idrFilter = "noise=amount=0:drop=not(key),filter_units=pass_types=5|7|8,h264_mp4toannexb"
-	input := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
+	input := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "info", "-nostats", "-xerror",
 		"-i", videoPath, "-an", "-sn", "-dn", "-c:v", "copy", "-bsf:v", idrFilter,
 		"-avoid_negative_ts", "disabled", "-f", "nut", "-")
 	var stderr bytes.Buffer
@@ -392,6 +398,9 @@ func extractFastMotion(ctx context.Context, videoPath string, region motionRegio
 	if !hasDenseKeyframes(scan.log) {
 		return motionScan{}, fmt.Errorf("independent video frames are too sparse")
 	}
+	if match := copiedVideoStreamRE.FindStringSubmatch(stderr.String()); len(match) > 0 {
+		scan.videoStream = match[1]
+	}
 
 	// Repeat each 1 FPS motion value on the detector's 2 FPS time grid.
 	motion := make([]float64, 0, len(scan.diffs)*videoFPS)
@@ -403,6 +412,8 @@ func extractFastMotion(ctx context.Context, videoPath string, region motionRegio
 	scan.diffs = motion
 	return scan, nil
 }
+
+var copiedVideoStreamRE = regexp.MustCompile(`(?m)^\s*Stream #0:(\d+) -> #0:0 \(copy\)`)
 
 var frameTimeRE = regexp.MustCompile(`\bpts_time:\s*(\S+)`)
 
@@ -854,6 +865,54 @@ func (p *progressReport) emit() {
 	p.callback(p.update)
 }
 
+func fastScanNeedsFallback(ctx context.Context, videoPath string, scan motionScan, audioDuration float64) bool {
+	const tolerance = 2.0 // A sparse scan can end near the last IDR.
+	scanEnd := float64(len(scan.diffs)) / videoFPS
+	if math.Abs(scanEnd-audioDuration) <= tolerance {
+		return false
+	}
+
+	// Audio can end before or after the selected video track.
+	if videoEnd, ok := selectedVideoEnd(ctx, videoPath, scan.videoStream); ok {
+		return math.Abs(scanEnd-videoEnd) > tolerance
+	}
+	return true
+}
+
+func selectedVideoEnd(ctx context.Context, videoPath, stream string) (float64, bool) {
+	if stream == "" {
+		return 0, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-select_streams", stream,
+		"-show_entries", "stream=start_time,duration:format=start_time", "-of", "json", "-i", videoPath).Output()
+	if err != nil {
+		return 0, false
+	}
+
+	var metadata struct {
+		Streams []struct {
+			Start    string `json:"start_time"`
+			Duration string `json:"duration"`
+		} `json:"streams"`
+		Format struct {
+			Start string `json:"start_time"`
+		} `json:"format"`
+	}
+	if err := json.Unmarshal(out, &metadata); err != nil || len(metadata.Streams) != 1 {
+		return 0, false
+	}
+	videoStart, startErr := strconv.ParseFloat(metadata.Streams[0].Start, 64)
+	videoDuration, durationErr := strconv.ParseFloat(metadata.Streams[0].Duration, 64)
+	mediaStart, mediaErr := strconv.ParseFloat(metadata.Format.Start, 64)
+	if startErr != nil || durationErr != nil || mediaErr != nil || !(videoDuration > 0) {
+		return 0, false
+	}
+	end := videoStart - mediaStart + videoDuration
+	return end, end > 0 && end <= math.MaxFloat64
+}
+
 // Detect analyzes a video using FFmpeg on PATH. The caller can cancel work via ctx.
 func Detect(ctx context.Context, videoPath string, options Options) (Result, error) {
 	if err := ctx.Err(); err != nil {
@@ -869,6 +928,9 @@ func Detect(ctx context.Context, videoPath string, options Options) (Result, err
 	}
 	if !(options.MinHz >= 0 && options.MaxHz > options.MinHz && options.MaxHz <= sampleRate/2) {
 		return Result{}, fmt.Errorf("whistle frequencies must be ordered and between 0 and %d Hz", sampleRate/2)
+	}
+	if options.MaxHz < hzPerBin/2 {
+		return Result{}, fmt.Errorf("whistle band must reach at least %.3f Hz to include a non-DC bin", hzPerBin/2)
 	}
 	if !(options.MinRally > 0 && options.MaxRally >= options.MinRally && options.MaxRally <= math.MaxFloat64) {
 		return Result{}, fmt.Errorf("rally durations must be finite, positive, and ordered")
@@ -938,8 +1000,10 @@ func Detect(ctx context.Context, videoPath string, options Options) (Result, err
 	if err := context.Cause(workCtx); err != nil {
 		return Result{}, err
 	}
-	if fastVideoUsed && math.Abs(float64(len(scan.diffs))/videoFPS-audioDuration) > 2 {
-		// A sparse scan can end near the last IDR. Larger discrepancies need a full scan.
+	if fastVideoUsed && fastScanNeedsFallback(ctx, videoPath, scan, audioDuration) {
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
 		progress.phase(ProgressFallback)
 		var err error
 		scan, err = extractMotion(ctx, videoPath, region, progress)

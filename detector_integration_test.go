@@ -23,7 +23,7 @@ func TestDetectUsesDefaultVideoTrack(t *testing.T) {
 	defer cancel()
 	video := filepath.Join(t.TempDir(), "match.mp4")
 	cmd := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error",
-		"-f", "lavfi", "-i", "color=c=black:s=64x64:r=8:d=16",
+		"-f", "lavfi", "-i", "color=c=black:s=64x64:r=8:d=20",
 		"-f", "lavfi", "-i", "nullsrc=s=128x72:r=8:d=16,geq=lum='16+200*mod(floor(T),2)*between(T,6.5,12)':cb=128:cr=128",
 		"-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*4000*t)*between(t,1.8,2.2)':s=16000:d=16",
 		"-map", "0:v", "-map", "1:v", "-map", "2:a", "-disposition:v:0", "0", "-disposition:v:1", "default",
@@ -109,6 +109,40 @@ func TestDetectUsesDefaultVideoTrack(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("shorter audio", func(t *testing.T) {
+		if _, err := exec.LookPath("ffprobe"); err != nil {
+			t.Skip("FFprobe is required to verify video coverage")
+		}
+
+		dir := t.TempDir()
+		audio := filepath.Join(dir, "audio.m4a")
+		cmd := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-i", video,
+			"-map", "0:a", "-t", "10", "-c", "copy", audio)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("shorten fixture audio: %v\n%s", err, output)
+		}
+		shorter := filepath.Join(dir, "shorter-audio.mp4")
+		cmd = exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-i", video, "-i", audio,
+			"-map", "0:v", "-map", "1:a", "-c", "copy", shorter)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("combine fixture tracks: %v\n%s", err, output)
+		}
+
+		opts := DefaultOptions()
+		opts.ServeDelay = 5
+		result, err := Detect(ctx, shorter, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !result.FastVideoUsed || len(result.Rallies) != 1 {
+			t.Fatalf("FastVideoUsed = %t, rallies = %+v, want the fast scan and one rally", result.FastVideoUsed, result.Rallies)
+		}
+		incomplete := motionScan{diffs: make([]float64, 13*videoFPS), videoStream: "1"}
+		if !fastScanNeedsFallback(ctx, shorter, incomplete, 10) {
+			t.Fatal("an incomplete scan should fall back to the full video scan")
+		}
+	})
 
 	t.Run("canceled", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(ctx)

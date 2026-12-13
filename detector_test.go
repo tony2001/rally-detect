@@ -44,6 +44,35 @@ func TestScanWhistlesWithFragmentedReads(t *testing.T) {
 	}
 }
 
+func TestScanWhistlesDetectsEdgeFrequencyBands(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		hz    float64
+		minHz float64
+		maxHz float64
+	}{
+		{name: "below background band", hz: 250, minHz: 200, maxHz: 300},
+		{name: "Nyquist", hz: sampleRate / 2, minHz: 7990, maxHz: 8000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pcm := make([]byte, sampleRate*2)
+			for i := range sampleRate {
+				sample := int16(18000 * math.Cos(2*math.Pi*tc.hz*float64(i)/sampleRate))
+				binary.LittleEndian.PutUint16(pcm[2*i:], uint16(sample))
+			}
+			whistles, _, err := scanWhistles(t.Context(), bytes.NewReader(pcm), presets["medium"], tc.minHz, tc.maxHz, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(whistles) != 1 {
+				t.Fatalf("whistles for %g Hz = %+v, want one", tc.hz, whistles)
+			}
+		})
+	}
+}
+
 func TestScanWhistlesRejectsPartialSample(t *testing.T) {
 	t.Parallel()
 
@@ -156,6 +185,7 @@ func TestDetectRejectsInvalidOptions(t *testing.T) {
 	}{
 		{name: "sensitivity", change: func(o *Options) { o.Sensitivity = "unknown" }},
 		{name: "whistle frequencies", change: func(o *Options) { o.MaxHz = o.MinHz }},
+		{name: "whistle band", change: func(o *Options) { o.MinHz, o.MaxHz = 0, 10 }},
 		{name: "rally durations", change: func(o *Options) { o.MaxRally = math.Inf(1) }},
 		{name: "serve delay", change: func(o *Options) { o.ServeDelay = -2 }},
 		{name: "motion scale", change: func(o *Options) { o.MotionScale = math.NaN() }},
