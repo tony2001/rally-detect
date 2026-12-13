@@ -868,15 +868,12 @@ func (p *progressReport) emit() {
 func fastScanNeedsFallback(ctx context.Context, videoPath string, scan motionScan, audioDuration float64) bool {
 	const tolerance = 2.0 // A sparse scan can end near the last IDR.
 	scanEnd := float64(len(scan.diffs)) / videoFPS
-	if math.Abs(scanEnd-audioDuration) <= tolerance {
-		return false
-	}
-
-	// Audio can end before or after the selected video track.
 	if videoEnd, ok := selectedVideoEnd(ctx, videoPath, scan.videoStream); ok {
 		return math.Abs(scanEnd-videoEnd) > tolerance
 	}
-	return true
+
+	// Use audio as an estimate when the video duration is unavailable.
+	return math.Abs(scanEnd-audioDuration) > tolerance
 }
 
 func selectedVideoEnd(ctx context.Context, videoPath, stream string) (float64, bool) {

@@ -144,6 +144,33 @@ func TestDetectUsesDefaultVideoTrack(t *testing.T) {
 		}
 	})
 
+	t.Run("audio ends near the last keyframe", func(t *testing.T) {
+		if _, err := exec.LookPath("ffprobe"); err != nil {
+			t.Skip("FFprobe is required to verify video coverage")
+		}
+
+		sparseTail := filepath.Join(t.TempDir(), "sparse-tail.mp4")
+		cmd := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error",
+			"-f", "lavfi", "-i", "nullsrc=s=128x72:r=8:d=18,geq=lum='16+200*mod(floor(T),2)*between(T,9,16)':cb=128:cr=128",
+			"-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*4000*t)*between(t,4.5,4.9)':s=16000:d=12",
+			"-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-g", "240", "-sc_threshold", "0",
+			"-force_key_frames", "expr:gte(t,n_forced)*lt(t,12)", "-c:a", "aac", sparseTail)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("generate sparse-tail fixture: %v\n%s", err, output)
+		}
+
+		opts := DefaultOptions()
+		opts.ServeDelay = 5
+		result, err := Detect(ctx, sparseTail, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.FastVideoUsed || len(result.Rallies) != 1 || result.Rallies[0].End < 16 {
+			t.Fatalf("FastVideoUsed = %t, rallies = %+v, want the full scan to find the rally through at least 16s",
+				result.FastVideoUsed, result.Rallies)
+		}
+	})
+
 	t.Run("canceled", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
