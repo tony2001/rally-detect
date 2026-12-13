@@ -113,7 +113,7 @@ type rallyCandidate struct {
 	whistleIndex int
 }
 
-func ralliesFromServeWhistles(whistles []Whistle, motion []float64, motionThreshold float64, options Options) []rallyCandidate {
+func ralliesFromServeWhistles(whistles []Whistle, motion, regroupEnds []float64, motionThreshold float64, options Options) []rallyCandidate {
 	candidates := make([]rallyCandidate, 0, len(whistles))
 	for i, w := range whistles {
 		start := w.Start + options.ServeDelay
@@ -127,6 +127,7 @@ func ralliesFromServeWhistles(whistles []Whistle, motion []float64, motionThresh
 	})
 
 	var rallies []rallyCandidate
+	var previousMotionEnd float64
 	thresh := motionThreshold * options.MotionScale
 	videoEnd := float64(len(motion)) / videoFPS
 	for _, candidate := range candidates {
@@ -134,9 +135,17 @@ func ralliesFromServeWhistles(whistles []Whistle, motion []float64, motionThresh
 		if start >= videoEnd {
 			break
 		}
-		// Ignore whistles whose estimated start falls inside an ongoing rally.
-		if len(rallies) > 0 && start < rallies[len(rallies)-1].End {
-			continue
+		if len(rallies) > 0 {
+			previous := rallies[len(rallies)-1]
+			if start < previous.End {
+				continue
+			}
+			// A whistle inside the refined rally does not establish a new
+			// serve within that rally's provisional motion interval.
+			whistleStart := whistles[candidate.whistleIndex].Start
+			if start < previousMotionEnd && previous.Start <= whistleStart && whistleStart < previous.End {
+				continue
+			}
 		}
 
 		limit := min(start+options.MaxRally, videoEnd)
@@ -167,26 +176,24 @@ func ralliesFromServeWhistles(whistles []Whistle, motion []float64, motionThresh
 			}
 		}
 		end := min(float64(lastActive+1)/videoFPS, limit)
-		if end-start >= options.MinRally {
-			candidate.End = end
+		if end >= start+options.MinRally {
+			candidate.End = refineRallyEnd(start, end, options.MinRally, regroupEnds)
 			candidate.Source = "serve-whistle+motion"
-			candidate.AvgMotion = avgMotionInRange(motion, start, end)
+			candidate.AvgMotion = avgMotionInRange(motion, start, candidate.End)
 			rallies = append(rallies, candidate)
+			previousMotionEnd = end
 		}
 	}
 	return rallies
 }
 
-func refineRallyEnds(rallies []rallyCandidate, motion, regroupEnds []float64, minRally float64) {
+func refineRallyEnd(start, end, minRally float64, regroupEnds []float64) float64 {
 	const regroupWindow = 16.0
-	for i := range rallies {
-		rally := &rallies[i]
-		n := sort.SearchFloat64s(regroupEnds, rally.Start+minRally)
-		if n < len(regroupEnds) && regroupEnds[n] < min(rally.End, rally.Start+regroupWindow) {
-			rally.End = regroupEnds[n]
-			rally.AvgMotion = avgMotionInRange(motion, rally.Start, rally.End)
-		}
+	n := sort.SearchFloat64s(regroupEnds, start+minRally)
+	if n < len(regroupEnds) && regroupEnds[n] < min(end, start+regroupWindow) {
+		return regroupEnds[n]
 	}
+	return end
 }
 
 func breaksFromWhistles(whistles []Whistle, rallies []Rally, motion []float64, threshold, serveDelay float64) []Break {
@@ -224,16 +231,14 @@ func summarizeDetection(whistles []Whistle, scan motionScan, fastVideoUsed bool,
 		whistles[i].PostMotion = avgMotionInRange(motion, start+1.0, start+5.0)
 	}
 
-	candidates := ralliesFromServeWhistles(whistles, motion, motionThresh, options)
-	refineRallyEnds(candidates, motion, scan.regroupEnds, options.MinRally)
+	candidates := ralliesFromServeWhistles(whistles, motion, scan.regroupEnds, motionThresh, options)
 
 	if fastVideoUsed {
 		// A 1 FPS difference summarizes the second ending at its later frame.
 		// Check the preceding half-second tick for candidates the first pass missed.
 		alignedDiffs := slices.Concat(scan.diffs[1:], scan.diffs[len(scan.diffs)-1:])
 		alignedMotion, alignedThreshold := summarizeMotion(alignedDiffs)
-		additional := ralliesFromServeWhistles(whistles, alignedMotion, alignedThreshold, options)
-		refineRallyEnds(additional, alignedMotion, scan.regroupEnds, options.MinRally)
+		additional := ralliesFromServeWhistles(whistles, alignedMotion, scan.regroupEnds, alignedThreshold, options)
 		for _, candidate := range additional {
 			if slices.ContainsFunc(candidates, func(r rallyCandidate) bool {
 				return r.whistleIndex == candidate.whistleIndex || (r.Start < candidate.End && candidate.Start < r.End)

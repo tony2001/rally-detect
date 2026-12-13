@@ -258,6 +258,39 @@ func TestDetectRejectsInvalidOptions(t *testing.T) {
 	}
 }
 
+func TestRallyMinimumDurationAtDifferentOffsets(t *testing.T) {
+	t.Parallel()
+
+	opts := DefaultOptions()
+	opts.MinRally, opts.MaxRally = 3.5, 3.5
+	opts.ServeDelay = 0
+
+	for _, tc := range []struct {
+		name       string
+		start      float64
+		frameCount int
+		want       int
+	}{
+		{name: "aligned start", start: 0.50, frameCount: 16, want: 1},
+		{name: "shifted start", start: 0.52, frameCount: 16, want: 1},
+		{name: "video ends too soon", start: 0.52, frameCount: 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			motion := make([]float64, tc.frameCount)
+			for i := range motion {
+				motion[i] = 2
+			}
+			rallies := ralliesFromServeWhistles([]Whistle{{Start: tc.start}}, motion, nil, 1, opts)
+			if len(rallies) != tc.want {
+				t.Fatalf("rallies = %+v, want %d", rallies, tc.want)
+			}
+			if len(rallies) == 1 && rallies[0].End != tc.start+opts.MaxRally {
+				t.Fatalf("rally = %+v, want an end at %v", rallies[0], tc.start+opts.MaxRally)
+			}
+		})
+	}
+}
+
 func TestSummarizeDetectionRecoversFastRally(t *testing.T) {
 	t.Parallel()
 
@@ -282,6 +315,34 @@ func TestSummarizeDetectionRecoversFastRally(t *testing.T) {
 	}
 	if fast.Rallies[1] != base.Rallies[0] {
 		t.Fatalf("original rally changed from %+v to %+v", base.Rallies[0], fast.Rallies[1])
+	}
+}
+
+func TestCourtRegroupKeepsNextRally(t *testing.T) {
+	t.Parallel()
+
+	opts := DefaultOptions()
+	opts.ServeDelay = 2
+	scan := motionScan{diffs: make([]float64, 100*videoFPS), regroupEnds: []float64{7}}
+	for i := 2 * videoFPS; i < 17*videoFPS; i++ {
+		scan.diffs[i] = 9
+	}
+
+	for _, tc := range []struct {
+		name string
+		fast bool
+	}{
+		{name: "full"},
+		{name: "fast", fast: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			whistles := []Whistle{{Start: 0}, {Start: 6}, {Start: 8}}
+			result := summarizeDetection(whistles, scan, tc.fast, opts)
+			rallies := result.Rallies
+			if len(rallies) != 2 || rallies[0].Start != 2 || rallies[0].End != 7 || rallies[1].Start != 10 {
+				t.Fatalf("rallies = %+v, want a rally from 2s to 7s and another starting at 10s", rallies)
+			}
+		})
 	}
 }
 
