@@ -144,8 +144,10 @@ func extractWhistles(ctx context.Context, videoPath string, cfg preset, minHz, m
 	processCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// Fill any leading audio gap so PCM samples are timed from the media start.
 	cmd := exec.CommandContext(processCtx, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-		"-i", videoPath, "-vn", "-ac", "1", "-ar", strconv.Itoa(sampleRate), "-f", "s16le", "-")
+		"-i", videoPath, "-vn", "-af", "aresample=async=1:first_pts=0",
+		"-ac", "1", "-ar", strconv.Itoa(sampleRate), "-f", "s16le", "-")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
@@ -337,7 +339,7 @@ type motionScan struct {
 
 func extractMotion(ctx context.Context, videoPath string, region motionRegion, progress *progressReport) (motionScan, error) {
 	// Drop non-reference frames before scaling and cropping.
-	vf := fmt.Sprintf("fps=%d,crop=%s,scale=%d:%d:flags=fast_bilinear,format=gray",
+	vf := fmt.Sprintf("fps=%d:start_time=0,crop=%s,scale=%d:%d:flags=fast_bilinear,format=gray",
 		videoFPS, region.crop, frameW, frameH)
 
 	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
@@ -357,7 +359,8 @@ func extractFastMotion(ctx context.Context, videoPath string, region motionRegio
 	// Keep independently decodable H.264 IDR pictures and their parameter sets.
 	const idrFilter = "noise=amount=0:drop=not(key),filter_units=pass_types=5|7|8,h264_mp4toannexb"
 	input := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
-		"-i", videoPath, "-an", "-sn", "-dn", "-c:v", "copy", "-bsf:v", idrFilter, "-f", "nut", "-")
+		"-i", videoPath, "-an", "-sn", "-dn", "-c:v", "copy", "-bsf:v", idrFilter,
+		"-avoid_negative_ts", "disabled", "-f", "nut", "-")
 	var stderr bytes.Buffer
 	input.Stderr = &stderr
 	packets, err := input.StdoutPipe()
@@ -368,9 +371,10 @@ func extractFastMotion(ctx context.Context, videoPath string, region motionRegio
 		return motionScan{}, ffmpegError(err, stderr.String())
 	}
 
-	vf := fmt.Sprintf("showinfo=checksum=0,fps=1,crop=%s,scale=%d:%d:flags=fast_bilinear,format=gray",
+	vf := fmt.Sprintf("showinfo=checksum=0,fps=1:start_time=0,crop=%s,scale=%d:%d:flags=fast_bilinear,format=gray",
 		region.crop, frameW, frameH)
-	decode := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "info", "-xerror",
+	// Keep timestamps in the input media timeline through the packet pipe.
+	decode := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "info", "-xerror", "-copyts",
 		"-f", "nut", "-i", "-", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "gray", "-")
 	decode.Stdin = packets
 	scan, decodeErr := readMotion(decode, region, 1, progress)
@@ -661,21 +665,29 @@ func estimateServeStart(motion []float64, whistleTime, threshold float64) float6
 	return start
 }
 
-func ralliesFromServeWhistles(whistles []Whistle, motion []float64, motionThreshold float64, options Options) []Rally {
-	starts := make([]float64, 0, len(whistles))
-	for _, w := range whistles {
+type rallyCandidate struct {
+	Rally
+	whistleIndex int
+}
+
+func ralliesFromServeWhistles(whistles []Whistle, motion []float64, motionThreshold float64, options Options) []rallyCandidate {
+	candidates := make([]rallyCandidate, 0, len(whistles))
+	for i, w := range whistles {
 		start := w.Start + options.ServeDelay
 		if options.ServeDelay == autoServeDelay {
 			start = estimateServeStart(motion, w.Start, motionThreshold)
 		}
-		starts = append(starts, start)
+		candidates = append(candidates, rallyCandidate{Rally: Rally{Start: start}, whistleIndex: i})
 	}
-	sort.Float64s(starts)
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].Start < candidates[j].Start
+	})
 
-	var rallies []Rally
+	var rallies []rallyCandidate
 	thresh := motionThreshold * options.MotionScale
 	videoEnd := float64(len(motion)) / videoFPS
-	for _, start := range starts {
+	for _, candidate := range candidates {
+		start := candidate.Start
 		if start >= videoEnd {
 			break
 		}
@@ -713,18 +725,16 @@ func ralliesFromServeWhistles(whistles []Whistle, motion []float64, motionThresh
 		}
 		end := min(float64(lastActive+1)/videoFPS, limit)
 		if end-start >= options.MinRally {
-			rallies = append(rallies, Rally{
-				Start:     start,
-				End:       end,
-				Source:    "serve-whistle+motion",
-				AvgMotion: avgMotionInRange(motion, start, end),
-			})
+			candidate.End = end
+			candidate.Source = "serve-whistle+motion"
+			candidate.AvgMotion = avgMotionInRange(motion, start, end)
+			rallies = append(rallies, candidate)
 		}
 	}
 	return rallies
 }
 
-func refineRallyEnds(rallies []Rally, motion, regroupEnds []float64, minRally float64) {
+func refineRallyEnds(rallies []rallyCandidate, motion, regroupEnds []float64, minRally float64) {
 	const regroupWindow = 16.0
 	for i := range rallies {
 		rally := &rallies[i]
@@ -958,29 +968,34 @@ func summarizeDetection(whistles []Whistle, scan motionScan, fastVideoUsed bool,
 		whistles[i].PostMotion = avgMotionInRange(motion, start+1.0, start+5.0)
 	}
 
-	rallies := ralliesFromServeWhistles(whistles, motion, motionThresh, options)
-	refineRallyEnds(rallies, motion, scan.regroupEnds, options.MinRally)
+	candidates := ralliesFromServeWhistles(whistles, motion, motionThresh, options)
+	refineRallyEnds(candidates, motion, scan.regroupEnds, options.MinRally)
 
 	if fastVideoUsed {
 		// A 1 FPS difference summarizes the second ending at its later frame.
-		// Check the preceding half-second tick for rallies the first pass missed.
+		// Check the preceding half-second tick for candidates the first pass missed.
 		alignedDiffs := slices.Concat(scan.diffs[1:], scan.diffs[len(scan.diffs)-1:])
 		alignedMotion, alignedThreshold := summarizeMotion(alignedDiffs)
 		additional := ralliesFromServeWhistles(whistles, alignedMotion, alignedThreshold, options)
 		refineRallyEnds(additional, alignedMotion, scan.regroupEnds, options.MinRally)
 		for _, candidate := range additional {
-			if slices.ContainsFunc(rallies, func(r Rally) bool {
-				return r.Start < candidate.End && candidate.Start < r.End
+			if slices.ContainsFunc(candidates, func(r rallyCandidate) bool {
+				return r.whistleIndex == candidate.whistleIndex || (r.Start < candidate.End && candidate.Start < r.End)
 			}) {
 				continue
 			}
 			candidate.AvgMotion = avgMotionInRange(motion, candidate.Start, candidate.End)
-			rallies = append(rallies, candidate)
+			candidates = append(candidates, candidate)
 		}
-		sort.Slice(rallies, func(i, j int) bool {
-			return rallies[i].Start < rallies[j].Start
+		sort.Slice(candidates, func(i, j int) bool {
+			return candidates[i].Start < candidates[j].Start
 		})
 	}
+	var rallies []Rally
+	for _, candidate := range candidates {
+		rallies = append(rallies, candidate.Rally)
+	}
+
 	serveDelay := options.ServeDelay
 	if serveDelay == autoServeDelay {
 		serveDelay = serveDelayCenter

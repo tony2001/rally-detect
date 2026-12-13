@@ -5,6 +5,7 @@ package rallydetect
 import (
 	"context"
 	"errors"
+	"math"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -69,6 +70,42 @@ func TestDetectUsesDefaultVideoTrack(t *testing.T) {
 			}
 			if r := result.Rallies[0]; r.Start < 6.5 || r.Start > 7 || r.End < 11 || r.End > 14 {
 				t.Fatalf("rally = %+v, want a start near 7s and an end near 12s", r)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, delay, videoTrack, audioTrack string
+		whistleStart, rallyEnd              float64
+	}{
+		{name: "delayed audio", delay: "1.5", videoTrack: "0:v:1", audioTrack: "1:a", whistleStart: 3.3, rallyEnd: 13.25},
+		{name: "delayed video", delay: "1.25", videoTrack: "1:v:1", audioTrack: "0:a", whistleStart: 1.8, rallyEnd: 14.5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			delayed := filepath.Join(t.TempDir(), "delayed.mp4")
+			cmd := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-v", "error", "-i", video,
+				"-itsoffset", tc.delay, "-i", video, "-map", tc.videoTrack, "-map", tc.audioTrack, "-c", "copy", delayed)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("delay fixture track: %v\n%s", err, output)
+			}
+
+			for _, fast := range []bool{false, true} {
+				opts := DefaultOptions()
+				opts.FastVideo = fast
+				opts.ServeDelay = 5
+				result, err := Detect(ctx, delayed, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result.FastVideoUsed != fast {
+					t.Fatalf("FastVideoUsed = %t, want %t", result.FastVideoUsed, fast)
+				}
+				if len(result.Whistles) != 1 || math.Abs(result.Whistles[0].Start-tc.whistleStart) > 0.1 {
+					t.Fatalf("fast=%t: whistles = %+v, want one near %.1fs", fast, result.Whistles, tc.whistleStart)
+				}
+				if len(result.Rallies) != 1 || math.Abs(result.Rallies[0].End-tc.rallyEnd) > 0.6 {
+					t.Fatalf("fast=%t: rallies = %+v, want one ending near %.2fs", fast, result.Rallies, tc.rallyEnd)
+				}
 			}
 		})
 	}

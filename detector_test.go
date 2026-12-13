@@ -247,3 +247,16 @@ func TestOptionsEncodingOmitsProgressCallback(t *testing.T) {
 		})
 	}
 }
+
+func TestFastRallyRecoveryUsesEachWhistleOnce(t *testing.T) {
+	t.Parallel()
+
+	diffs := make([]float64, 80)
+	for i, diff := range []float64{0, 0, 9, 4, 7, 4, 2, 0, 2, 7, 1, 5, 4, 9, 9, 6} {
+		diffs[2*i], diffs[2*i+1] = diff, diff
+	}
+	result := summarizeDetection([]Whistle{{Start: 0}}, motionScan{diffs: diffs}, true, DefaultOptions())
+	if len(result.Rallies) != 1 || result.Rallies[0].Start != 3 || result.Rallies[0].End != 6.5 {
+		t.Fatalf("rallies = %+v, want only the original interval from 3 to 6.5 seconds", result.Rallies)
+	}
+}
