@@ -39,8 +39,29 @@ func TestScanWhistlesWithFragmentedReads(t *testing.T) {
 	if len(whistles) != 1 || whistles[0].BlastCount != 2 {
 		t.Fatalf("whistles = %+v, want one whistle with two blasts", whistles)
 	}
-	if w := whistles[0]; math.Abs(w.Start-0.2) > 0.04 || math.Abs(w.Start+w.Duration-1.4) > 0.04 {
+	const tolerance = 0.04 + 1e-9 // Two hops plus rounding slack for the exported seconds.
+	if w := whistles[0]; math.Abs(w.Start-0.2) > tolerance || math.Abs(w.Start+w.Duration-1.4) > tolerance {
 		t.Fatalf("whistle = %+v, want interval near 0.2 to 1.4 seconds", w)
+	}
+}
+
+func TestScanWhistlesMinimumDurationIsIndependentOfOffset(t *testing.T) {
+	t.Parallel()
+
+	const burstSamples = 225 * sampleRate / 1000
+	for _, offset := range []int{sampleRate / 2, sampleRate, 2 * sampleRate, 3 * sampleRate, 4 * sampleRate} {
+		pcm := make([]byte, 2*(offset+burstSamples+sampleRate/5))
+		for i := range burstSamples {
+			sample := int16(18000 * math.Cos(2*math.Pi*4000*float64(i)/sampleRate))
+			binary.LittleEndian.PutUint16(pcm[2*(offset+i):], uint16(sample))
+		}
+		whistles, _, err := scanWhistles(t.Context(), bytes.NewReader(pcm), presets["medium"], 2400, 4400, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(whistles) != 1 || whistles[0].Duration != 0.24 {
+			t.Fatalf("whistles at %.2fs = %+v, want one lasting 0.24s", float64(offset)/sampleRate, whistles)
+		}
 	}
 }
 

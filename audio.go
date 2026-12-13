@@ -31,15 +31,15 @@ type Whistle struct {
 }
 
 type preset struct {
-	Ratio  float64
-	Energy float64
-	MinDur float64
+	Ratio      float64
+	Energy     float64
+	MinSamples int64
 }
 
 var presets = map[string]preset{
-	"low":    {Ratio: 6.0, Energy: 1.2, MinDur: 0.35},
-	"medium": {Ratio: 3.5, Energy: 0.4, MinDur: 0.24},
-	"high":   {Ratio: 1.8, Energy: 0.12, MinDur: 0.16},
+	"low":    {Ratio: 6.0, Energy: 1.2, MinSamples: 350 * sampleRate / 1000},
+	"medium": {Ratio: 3.5, Energy: 0.4, MinSamples: 240 * sampleRate / 1000},
+	"high":   {Ratio: 1.8, Energy: 0.12, MinSamples: 160 * sampleRate / 1000},
 }
 
 func extractWhistles(ctx context.Context, videoPath string, cfg preset, minHz, maxHz float64, progress *progressReport) ([]Whistle, float64, error) {
@@ -90,9 +90,13 @@ func scanWhistles(ctx context.Context, input io.Reader, cfg preset, minHz, maxHz
 		window[i] = 0.5 * (1 - math.Cos(2*math.Pi*float64(i)/float64(winSize-1)))
 	}
 
-	type segment struct{ start, end float64 }
+	const (
+		maxQuietSamples = 80 * sampleRate / 1000
+		mergeGapSamples = 1500 * sampleRate / 1000
+	)
+	type segment struct{ start, end int64 }
 	var segments []segment
-	segStart, segLast := -1.0, -1.0
+	segStart, segLast := int64(-1), int64(-1)
 
 	var pcm [winSize * 2]byte
 	var frame [winSize]float64
@@ -117,7 +121,6 @@ func scanWhistles(ctx context.Context, input io.Reader, cfg preset, minHz, maxHz
 		if progress != nil && pos%(10*hopSize) == 0 {
 			progress.advance(progressAudio, float64(samplesRead)/sampleRate)
 		}
-		t := float64(pos) / sampleRate
 		for i := range frame {
 			sample := int16(binary.LittleEndian.Uint16(pcm[2*i:]))
 			frame[i] = (float64(sample) / 32768.0) * window[i]
@@ -138,37 +141,41 @@ func scanWhistles(ctx context.Context, input io.Reader, cfg preset, minHz, maxHz
 		ratio := inBand / (outBand + 1e-9)
 		if ratio >= cfg.Ratio && inBand >= cfg.Energy {
 			if segStart < 0 {
-				segStart = t
+				segStart = pos
 			}
-			segLast = t
-		} else if segStart >= 0 && (t-segLast) > 0.08 {
-			if (segLast - segStart) >= cfg.MinDur {
+			segLast = pos
+		} else if segStart >= 0 && pos-segLast > maxQuietSamples {
+			if segLast-segStart >= cfg.MinSamples {
 				segments = append(segments, segment{start: segStart, end: segLast})
 			}
-			segStart = -1.0
+			segStart = -1
 		}
 
 		// Retain the overlap and read only the next hop.
 		copy(pcm[:], pcm[2*hopSize:])
 		next = pcm[2*(winSize-hopSize):]
 	}
-	if segStart >= 0 && (segLast-segStart) >= cfg.MinDur {
+	if segStart >= 0 && segLast-segStart >= cfg.MinSamples {
 		segments = append(segments, segment{start: segStart, end: segLast})
 	}
 
 	var whistles []Whistle
+	var merged segment
 	for _, seg := range segments {
-		if len(whistles) > 0 && (seg.start-(whistles[len(whistles)-1].Start+whistles[len(whistles)-1].Duration)) <= 1.5 {
+		if len(whistles) > 0 && seg.start-merged.end <= mergeGapSamples {
+			merged.end = seg.end
 			last := &whistles[len(whistles)-1]
-			last.Duration = seg.end - last.Start
+			last.Duration = float64(merged.end-merged.start) / sampleRate
 			last.BlastCount++
-		} else {
-			whistles = append(whistles, Whistle{
-				Start:      seg.start,
-				Duration:   seg.end - seg.start,
-				BlastCount: 1,
-			})
+			continue
 		}
+
+		merged = seg
+		whistles = append(whistles, Whistle{
+			Start:      float64(seg.start) / sampleRate,
+			Duration:   float64(seg.end-seg.start) / sampleRate,
+			BlastCount: 1,
+		})
 	}
 	return whistles, float64(samplesRead) / sampleRate, nil
 }
