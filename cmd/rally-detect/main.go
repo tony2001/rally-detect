@@ -60,8 +60,9 @@ func main() {
 
 	flag.Parse()
 	options.FastVideo = options.FastVideo && !*slowVideo
-	if flag.NArg() < 1 {
-		fmt.Println("Usage: rally-detect [options] <match.mp4>")
+	if flag.NArg() != 1 {
+		fmt.Fprintf(os.Stderr, "expected exactly one input video path, got %d\n", flag.NArg())
+		fmt.Fprintln(os.Stderr, "Usage: rally-detect [options] <match.mp4>")
 		flag.PrintDefaults()
 		os.Exit(1)
 	}
